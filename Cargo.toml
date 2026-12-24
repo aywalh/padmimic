@@ -1,6 +1,6 @@
 [package]
 name = "padmimic"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Controller remapper for Windows: real gamepad to keyboard, mouse and a virtual Xbox 360 controller"
 license = "MIT"
@@ -20,3 +20,7 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# the embedded pictures are decoded in tests and debug builds: unoptimised that takes minutes
+[profile.dev.package."*"]
+opt-level = 2

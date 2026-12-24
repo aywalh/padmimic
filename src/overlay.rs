@@ -298,6 +298,7 @@ mod tests {
             on: std::sync::atomic::AtomicBool::new(false),
             live: Mutex::default(),
             set_cmd: Mutex::default(),
+            restart: Default::default(),
             events: Mutex::default(),
         });
         let window = Window::default();

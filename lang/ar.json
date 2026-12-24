@@ -363,5 +363,10 @@
   "Animated": "متحرك",
   "No matching controllers.": "لا توجد وحدات تحكم مطابقة.",
   "Add a folder with a skin.json and its images to the skins folder. Your own skins appear alongside the included controller designs.": "أضف مجلداً يحتوي على skin.json وصوره إلى مجلد السمات. تظهر سماتك إلى جانب تصميمات وحدات التحكم المضمنة.",
-  "Match controller colours": "مطابقة ألوان وحدة التحكم"
+  "Match controller colours": "مطابقة ألوان وحدة التحكم",
+  "Undo": "تراجع",
+  "Redo": "إعادة",
+  "Unsaved changes restored": "تمت استعادة التغييرات غير المحفوظة",
+  "A profile with this name exists and will be replaced.": "يوجد ملف بهذا الاسم وسيتم استبداله.",
+  "Profile “{}” loaded · Ctrl+Z brings your unsaved changes back": "تم تحميل الملف «{}» · Ctrl+Z يعيد التغييرات غير المحفوظة"
 }

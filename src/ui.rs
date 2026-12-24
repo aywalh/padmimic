@@ -4,6 +4,7 @@
 use crate::engine::{self, Event, Shared, eval_stick, pad_down};
 use crate::i18n::{self, tr, trf};
 use crate::update::{self, State as Upd};
+use crate::history::{History, Snap};
 use crate::model::*;
 use crate::winio;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Theme, Vec2, vec2};
@@ -915,6 +916,8 @@ pub struct App {
     frame_pacer: FramePacer,
     controller_overlay: crate::overlay::Window,
     taskbar_icon_applied: bool,
+    history: History,
+    restart: bool, // another profile was put in place: the engine starts over with it
 }
 
 impl App {
@@ -932,13 +935,21 @@ impl App {
             }
         };
         let path = if st.auto_load_last && Profile::load(&st.last_profile).is_some() { st.last_profile.clone() } else { String::new() };
-        let p = Profile::load(&path).unwrap_or_default();
+        let saved = Profile::load(&path).unwrap_or_default();
+        // changes left unsaved last time
+        let draft = Draft::take();
+        let restored = draft.is_some();
+        let (path, saved, p) = match draft {
+            Some(d) => { let on_disk = Profile::load(&d.path).unwrap_or_default(); (d.path, on_disk, d.profile) }
+            None => (path, saved.clone(), saved),
+        };
         *s.profile.lock().unwrap() = Arc::new(p.clone());
         *s.settings.lock().unwrap() = Arc::new(st.clone());
         let epp_prev = st.disable_epp.then(|| winio::set_pointer_precision(false));
         let (p_sent, st_sent) = (s.profile.lock().unwrap().clone(), s.settings.lock().unwrap().clone());
         let mut app = App {
-            p_sent, st_sent, saved: p.clone(), p, s, st, path,
+            history: History::new(&p, &saved, &path), restart: false,
+            p_sent, st_sent, saved, p, s, st, path,
             profiles: vec![], tab: Tab::Controller, dlgs: vec![], cap: None, pick_tab: 0, adv_page: 0, adv_sel: 0, set_page: 0,
             epp_prev, auto_t: Instant::now(), auto_last: String::new(), toast: None, show_live: true, trail: Default::default(), lang_prompt, lang_more: false, upd: Arc::default(),
             vigem_msg: Arc::default(),
@@ -946,6 +957,7 @@ impl App {
             set_detail: false, look_sent: None, material_ok: true, show_settings: false, restore: None,
             skins: vec![], skin_errs: vec![], skins_loaded: false, cust_filter: 0, cust_search: String::new(), frame_pacer: FramePacer::default(), controller_overlay: crate::overlay::Window::default(), taskbar_icon_applied: false,
         };
+        if restored { app.toast(tr("Unsaved changes restored")) }
         app.scan_profiles();
         update::cleanup();
         if app.st.check_updates { app.check_updates() }
@@ -1039,14 +1051,37 @@ impl App {
     fn load(&mut self, path: &str) {
         match Profile::load(path) {
             Some(p) => {
+                let unsaved = self.p != self.saved;
                 self.p = p.clone();
                 self.saved = p;
                 self.path = path.into();
+                self.restart = true;
                 self.remember(path);
-                self.toast(trf("Profile “{}” loaded", &[&stem(path)]));
+                self.toast(trf(if unsaved { "Profile “{}” loaded · Ctrl+Z brings your unsaved changes back" } else { "Profile “{}” loaded" }, &[&stem(path)]));
             }
             None => self.toast(trf("Profile {} could not be loaded", &[&path])),
         }
+    }
+
+    /// Undo (`back`) or redo the last change of the profile.
+    fn step(&mut self, back: bool) {
+        let Some(Snap { p, saved, path }) = self.history.step(back) else { return };
+        if path != self.path {
+            self.restart = true;
+            if !path.is_empty() { self.remember(&path) }
+        }
+        (self.p, self.saved, self.path) = ((*p).clone(), (*saved).clone(), path);
+        (self.kb_pick, self.cap) = (None, None);
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        if self.cap.is_some() { return }
+        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if hit(Modifiers::COMMAND, Key::S) && self.p != self.saved { self.save() }
+        if ctx.egui_wants_keyboard_input() { return } // a text field has its own undo
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) { self.step(false) }
+        else if hit(Modifiers::COMMAND, Key::Z) { self.step(true) }
     }
 
     fn remember(&mut self, path: &str) {
@@ -1073,7 +1108,8 @@ impl App {
     fn capture(&mut self, focused: bool) {
         let Some((c, armed)) = self.cap else { return };
         let phys = self.s.live.lock().unwrap().phys;
-        let key = if focused { (1..255u16).find(|&k| winio::down(k)) } else { None };
+        // AltGr arrives as Ctrl + AltGr, and Shift / Ctrl / Alt also as a key without a side: take the real key
+        let key = focused.then(|| [0xA5].into_iter().chain((1..255u16).filter(|k| !(0x10..=0x12).contains(k))).find(|&k| winio::down(k))).flatten();
         let pad = Out::ALL.into_iter().find(|&o| pad_down(&phys, o));
         match (armed, key.is_some() || pad.is_some()) {
             (false, false) => self.cap = Some((c, true)), // wait until the click that started capture is released
@@ -1160,6 +1196,13 @@ impl App {
                             self.kb_pick = None;
                         }
                     });
+                }
+                if (self.history.can(true) || self.history.can(false)) && ui.available_width() > 90.0 {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (back, icon, tip) in [(false, Icon::Redo, format!("{} · Ctrl+Y", tr("Redo"))), (true, Icon::Undo, format!("{} · Ctrl+Z", tr("Undo")))] {
+                        let r = ui.add_enabled_ui(self.history.can(back), |ui| icon_btn(ui, icon, 34.0).on_hover_text(tip)).inner;
+                        if r.clicked() { self.step(back) }
+                    }
                 }
             });
         });
@@ -1444,7 +1487,7 @@ impl App {
             }
         });
         match pick {
-            Some(p) if p.is_empty() => { self.p = Profile::default(); self.saved = self.p.clone(); self.path.clear() }
+            Some(p) if p.is_empty() => { self.p = Profile::default(); self.saved = self.p.clone(); self.path.clear(); self.restart = true }
             Some(p) => self.load(&p),
             None => {}
         }
@@ -2835,6 +2878,9 @@ impl App {
             let s = &self.st;
             self.st = Settings {
                 recent: s.recent.clone(), last_profile: s.last_profile.clone(), lang: s.lang.clone(),
+                // set up elsewhere, not on this page: a click here must not delete them
+                profile_dir: s.profile_dir.clone(), auto_profile: s.auto_profile, auto_profiles: s.auto_profiles.clone(), party: s.party.clone(),
+                pad_on: s.pad_on, kb_on: s.kb_on, pad_model: s.pad_model, pad_skin: s.pad_skin.clone(), overlay: s.overlay.clone(),
                 theme: s.theme, accent: s.accent, pad_accent: s.pad_accent, backdrop: s.backdrop, opacity: s.opacity, dock: s.dock, smart_docking: s.smart_docking, tray_variant: s.tray_variant, motion: s.motion, size: s.size,
                 ..Settings::default()
             }
@@ -2905,10 +2951,12 @@ impl App {
     fn dlg_save_as(&mut self, ui: &mut egui::Ui, idx: usize) -> bool {
         let Some(Dlg::SaveAs(name)) = self.dlgs.get_mut(idx) else { return true };
         ui.horizontal(|ui| { ui.label(tr("Name:")); ui.text_edit_singleline(name); });
-        let name = name.trim().to_string();
+        let name = file_name(name);
+        let path = std::path::Path::new(&self.st.profile_dir).join(format!("{name}.json"));
+        let replaces = !name.is_empty() && path != std::path::Path::new(&self.path) && path.exists();
+        if replaces { ui.label(RichText::new(tr("A profile with this name exists and will be replaced.")).color(pal(ui.visuals().dark_mode).amber)); }
         if Self::ok_row(ui) && !name.is_empty() {
-            let path = std::path::Path::new(&self.st.profile_dir).join(format!("{name}.json")).display().to_string();
-            self.save_to(path);
+            self.save_to(path.display().to_string());
             return true;
         }
         false
@@ -3026,6 +3074,7 @@ impl App {
             self.p_sent = Arc::new(self.p.clone());
             *self.s.profile.lock().unwrap() = self.p_sent.clone();
         }
+        if std::mem::take(&mut self.restart) { self.s.restart.store(true, Relaxed) }
         if *self.st_sent != self.st {
             if self.st.disable_epp != self.st_sent.disable_epp {
                 if self.st.disable_epp { self.epp_prev = Some(winio::set_pointer_precision(false)) }
@@ -3362,6 +3411,7 @@ impl eframe::App for App {
         self.controller_overlay.poll(&mut self.st.overlay);
         self.capture(winio::own_foreground());
         self.background();
+        self.shortcuts(&ctx);
         self.look(&ctx);
         let on = self.s.on.load(Relaxed);
         // while the game has focus nobody watches this window at 60 fps: its CPU/GPU time belongs to the game
@@ -3433,6 +3483,8 @@ impl eframe::App for App {
         let overlay_skin = self.skins.iter().find(|s| s.id == self.st.pad_skin).cloned();
         self.controller_overlay.show(&ctx, &self.st.overlay, self.s.clone(), overlay_skin);
         if matches!(*self.upd.lock().unwrap(), Upd::Restarting) { ctx.send_viewport_cmd(egui::ViewportCommand::Close) }
+        let flowing = ctx.input(|i| i.pointer.any_down()) || ctx.egui_wants_keyboard_input();
+        self.history.track(&self.p, &self.saved, &self.path, flowing);
         self.sync();
         #[cfg(debug_assertions)]
         crate::pad::dev_snapshot(&ctx);
@@ -3443,6 +3495,7 @@ impl eframe::App for App {
         self.s.on.store(false, Relaxed);
         std::thread::sleep(Duration::from_millis(20)); // let the engine release held keys
         self.controller_overlay.poll(&mut self.st.overlay);
+        if self.p != self.saved { Draft { path: self.path.clone(), profile: self.p.clone() }.save() }
         self.st.save();
     }
 }

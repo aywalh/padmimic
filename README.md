@@ -21,6 +21,7 @@ The coloured labels show each key's assigned output. The screenshot uses an exam
 - Set a walk key and walk speed for finer movement.
 - Assign additional keyboards to virtual players 2–4 from the device list in **Controller**.
 - Switch controller mappings and keyboard mappings on or off independently.
+- Undo and redo every change with **Ctrl+Z** / **Ctrl+Y**. Unsaved changes come back on the next start.
 
 Enable **Keyboard** mappings, turn padmimic **On**, and use the live preview to check your layout. Virtual Xbox 360 output requires [ViGEmBus](https://github.com/nefarius/ViGEmBus).
 

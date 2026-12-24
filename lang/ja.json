@@ -363,5 +363,10 @@
   "Animated": "アニメーション",
   "No matching controllers.": "一致するコントローラーはありません。",
   "Add a folder with a skin.json and its images to the skins folder. Your own skins appear alongside the included controller designs.": "skin.json と画像を含むフォルダーをスキンフォルダーに追加してください。独自のスキンは内蔵のコントローラーデザインと一緒に表示されます。",
-  "Match controller colours": "コントローラーの色に合わせる"
+  "Match controller colours": "コントローラーの色に合わせる",
+  "Undo": "元に戻す",
+  "Redo": "やり直す",
+  "Unsaved changes restored": "未保存の変更を復元しました",
+  "A profile with this name exists and will be replaced.": "同じ名前のプロファイルは上書きされます。",
+  "Profile “{}” loaded · Ctrl+Z brings your unsaved changes back": "プロファイル「{}」を読み込みました · Ctrl+Z で未保存の変更に戻ります"
 }

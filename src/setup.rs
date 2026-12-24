@@ -201,7 +201,7 @@ pub fn refresh_version(dir: &Path) {
 /// The running exe can't delete itself: a hidden PowerShell waits until this process is gone.
 /// Only padmimic's own files go; a folder the user picked keeps everything else.
 fn schedule_delete(dir: &Path, wipe: bool) -> Result<(), String> {
-    let data = if wipe { "Remove-Item -LiteralPath \"$d\\settings.json\", \"$d\\profiles\" -Recurse -Force -ErrorAction SilentlyContinue" } else { "" };
+    let data = if wipe { "Remove-Item -LiteralPath \"$d\\settings.json\", \"$d\\settings.json.bad\", \"$d\\unsaved.json\", \"$d\\profiles\" -Recurse -Force -ErrorAction SilentlyContinue" } else { "" };
     let script = format!(
         "Wait-Process -Id {pid} -ErrorAction SilentlyContinue
 $d = '{d}'

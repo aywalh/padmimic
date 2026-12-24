@@ -3,6 +3,7 @@ mod brand;
 mod devices;
 mod docking;
 mod engine;
+mod history;
 mod i18n;
 mod icons;
 mod model;
@@ -23,6 +24,11 @@ use std::sync::{Arc, Mutex};
 fn main() -> eframe::Result {
     // padmimic-setup.exe (same exe, other name) installs, --uninstall removes
     if let Some(m) = setup::mode() { return setup::run(m) }
+    let wait_ms = if std::env::args().any(|a| a == update::UPDATED) { 15_000 } else { 0 };
+    if !winio::only_instance(wait_ms) {
+        tray::show_running();
+        return Ok(());
+    }
     // profiles/settings live next to the exe, wherever it is started from
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
         let _ = std::env::set_current_dir(dir);
@@ -38,6 +44,7 @@ fn main() -> eframe::Result {
         on: AtomicBool::new(false),
         live: Mutex::new(Live { status: "Connecting…".into(), ..Default::default() }),
         set_cmd: Mutex::default(),
+        restart: AtomicBool::new(false),
         events: Mutex::default(),
     });
     let zoom = ui::SIZES[st.size as usize % ui::SIZES.len()];

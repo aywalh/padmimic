@@ -19,6 +19,8 @@ pub fn repository_url() -> Option<String> {
 }
 const DEFAULT_REPOSITORY_ID: u64 = 1458600743;
 const NO_WINDOW: u32 = 0x0800_0000;
+/// Argument for the freshly installed exe: the old one is still closing, wait for it.
+pub const UPDATED: &str = "--updated";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -114,7 +116,7 @@ if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $want.ToUpper()) {{ Remove-Item
         let _ = std::fs::rename(&old, &exe); // put the working version back
         return Err(format!("Update: {e}"));
     }
-    std::process::Command::new(&exe).spawn().map_err(|e| format!("Update: {e}"))?;
+    std::process::Command::new(&exe).arg(UPDATED).spawn().map_err(|e| format!("Update: {e}"))?;
     Ok(())
 }
 

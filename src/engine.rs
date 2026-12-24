@@ -108,6 +108,8 @@ pub struct Shared {
     pub on: AtomicBool,
     pub live: Mutex<Live>,
     pub set_cmd: Mutex<Option<usize>>,
+    /// Another profile was loaded: back to set 1, nothing toggled or half-run from the old one.
+    pub restart: AtomicBool,
     pub events: Mutex<Vec<Event>>,
 }
 
@@ -136,7 +138,7 @@ pub fn eval_stick(s: &Stick, x: i32, y_up: i32) -> StickEval {
     let circ = (full - 1.0) * s.square as f64 / 100.0 + 1.0;
     let adj = |v: f64| if circ > 1.0 { v / circ } else { v };
     let (dead, max) = (s.dead as f64, s.max as f64);
-    let zone = |v: f64, d: f64| ((adj(v).abs() - adj(d)) / (max - adj(d))).clamp(0.0, 1.0);
+    let zone = |v: f64, d: f64| ((adj(v).abs() - adj(d)) / (max - adj(d)).max(1.0)).clamp(0.0, 1.0);
     StickEval {
         safe: raw * raw > dead * dead,
         bearing,
@@ -809,8 +811,9 @@ struct Engine {
     rt: HashMap<Elem, BtnRt>,
     dirs: [DirDelay; 3], // sticks 0/1, d-pad
     set: usize,
+    // what switched the set and where to go back; keys by key code (`trigger`), their index differs per set
     while_held: Option<(Elem, usize)>,
-    two_way: Option<(Elem, usize)>,
+    two_way: Option<(Elem, usize, bool)>, // + was it down last tick
     keys: [Option<(u64, u64)>; 256], // down since, last repeat
     mouse: [bool; 6],
     px: (f64, f64),
@@ -820,6 +823,21 @@ struct Engine {
     spring_origin: Option<(i32, i32)>,
     aim: AimState,
     pps: (f32, f32),
+}
+
+/// Identity of a set switcher across sets: `Key` holds the key code here, not an index.
+fn trigger(set: &Set, e: Elem) -> Elem {
+    match e {
+        Elem::Key(i) => Elem::Key(set.keys.get(i as usize).map_or(0, |k| k.vk)),
+        e => e,
+    }
+}
+
+fn trigger_down(t: Elem, samples: &[Sample], keys: bool) -> bool {
+    match t {
+        Elem::Key(vk) => keys && vk != 0 && winio::down(vk),
+        t => samples.iter().any(|x| x.0 == t && x.1),
+    }
 }
 
 /// One input sample: (virtual button, pressed, distance 0..1, analog).
@@ -881,13 +899,22 @@ impl Engine {
         v
     }
 
-    fn switch_set(&mut self, s: usize, samples: &[Sample]) {
+    fn switch_set(&mut self, s: usize, p: &Profile, samples: &[Sample], keys: bool) {
         if s == self.set || s > 7 {
             return;
         }
         self.set = s;
-        // held buttons must not fire again in the new set
-        self.rt = samples.iter().map(|x| (x.0, BtnRt::fresh(x.1))).collect();
+        // held buttons must not count as pressed again in the new set (its keys are other ones: ask for those)
+        self.rt = samples.iter().filter(|x| !matches!(x.0, Elem::Key(_))).map(|x| (x.0, BtnRt::fresh(x.1)))
+            .chain(p.sets[s].keys.iter().enumerate().map(|(i, k)| (Elem::Key(i as u16), BtnRt::fresh(keys && winio::down(k.vk)))))
+            .collect();
+    }
+
+    /// Start over with another profile. Held outputs are released by the next `output`.
+    fn restart(&mut self) {
+        self.set = 0;
+        self.rt.clear();
+        (self.while_held, self.two_way) = (None, None);
     }
 
     fn release_all(&mut self) {
@@ -916,6 +943,11 @@ impl Engine {
                 block[k.vk as usize & 0xFF] = true;
             }
             if p.walk_vk != 0 { block[p.walk_vk as usize & 0xFF] = true } // walk key is a pad thing too
+            // a swallowed key that holds a set stays swallowed there, or Windows reports it as released
+            if let Some((Elem::Key(vk), _)) = self.while_held {
+                let vk = vk as usize & 0xFF;
+                block[vk] |= winio::BLOCK[vk].load(Relaxed);
+            }
         }
         for (b, v) in winio::BLOCK.iter().zip(block) { b.store(v, Relaxed) }
         // system-wide hooks delay every key/mouse event on the PC: only while something is blocked,
@@ -935,17 +967,16 @@ impl Engine {
             DY.swap(0, Relaxed);
             self.aim = AimState::default();
             self.release_all();
-            if let Some(s) = set_cmd { self.switch_set(s, &samples) }
+            // a set held by a button ends with switching off, or it would stay on with nobody holding it
+            let back = self.while_held.take().map(|h| h.1);
+            self.two_way = None;
+            if let Some(s) = set_cmd.or(back) { self.switch_set(s, p, &samples, kb_part) }
             return XGamepad::default();
         }
 
-        let mut two_way_back = false;
         for &(e, pressed, d, analog) in &samples {
             let Some(cfg) = set.button(e) else { continue };
             let rt = self.rt.entry(e).or_default();
-            if self.two_way.is_some_and(|t| t.0 == e) && rt.raw && !pressed && cfg.set.is_none() {
-                two_way_back = true;
-            }
             rt.update(e, cfg, pressed, d, analog, now, p.key_press_ms, &mut fx);
         }
 
@@ -961,8 +992,13 @@ impl Engine {
         self.output(&fx, st, now, dt_ms);
         live.pps = self.pps;
         for t in &fx.text { winio::type_text(t) }
-        for (path, args) in &fx.exec {
-            let _ = std::process::Command::new(path).args(args.split_whitespace()).spawn();
+        for (path, args) in fx.exec.drain(..) {
+            // own thread: starting a program takes milliseconds, the engine must not wait for it.
+            // Arguments go through as typed, so "C:\\My Games\\x.txt" in quotes stays one argument
+            thread::spawn(move || {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new(path).raw_arg(args).spawn();
+            });
         }
         if let Some(l) = fx.load.clone() { events.push(Event::LoadProfile(l)) }
 
@@ -971,22 +1007,29 @@ impl Engine {
         if let Some(s) = fx.set_to { next = Some(s as usize) }
         if let Some((e, s, cond)) = fx.set_req {
             match cond {
-                SetCond::WhileHeld => self.while_held = Some((e, self.set)),
-                SetCond::TwoWay => self.two_way = Some((e, self.set)),
+                SetCond::WhileHeld => self.while_held = Some((trigger(set, e), self.set)),
+                SetCond::TwoWay => self.two_way = Some((trigger(set, e), self.set, false)),
                 SetCond::OneWay => {}
             }
             next = Some(s as usize);
         }
         if let Some((e, back)) = self.while_held {
-            if !samples.iter().any(|x| x.0 == e && x.1) && fx.set_req.is_none() {
+            if !trigger_down(e, &samples, kb_part) && fx.set_req.is_none() {
                 self.while_held = None;
                 next = Some(back);
             }
         }
-        if two_way_back {
-            next = self.two_way.take().map(|t| t.1);
+        if let Some((t, back, was)) = self.two_way {
+            let down = trigger_down(t, &samples, kb_part);
+            self.two_way = Some((t, back, down));
+            // unless the button has its own set change in this set
+            let own = samples.iter().any(|s| trigger(set, s.0) == t && set.button(s.0).is_some_and(|b| b.set.is_some()));
+            if was && !down && !own && fx.set_req.is_none() {
+                self.two_way = None;
+                next = Some(back);
+            }
         }
-        if let Some(s) = next { self.switch_set(s, &samples) }
+        if let Some(s) = next { self.switch_set(s, p, &samples, kb_part) }
 
         let fx_pad = std::mem::take(&mut fx.pad);
         let walking = kb_part && p.walk_vk != 0 && winio::down(p.walk_vk);
@@ -1121,6 +1164,7 @@ fn run(s: Arc<Shared>) {
     let t0 = Instant::now();
     let mut eng = Engine::new();
     let (mut toggle_was, mut last) = (false, XGamepad::default());
+    let mut toggle_input = s.settings.lock().unwrap().toggle;
     let (mut slot, mut last_pkt, mut pkts, mut loops) = (None::<u32>, 0u32, 0u32, 0u32);
     let (mut stat_t, mut scan_t) = (Instant::now(), Instant::now() - Duration::from_secs(1));
     let mut events = vec![];
@@ -1214,9 +1258,12 @@ fn run(s: Arc<Shared>) {
         }
 
         let t = match st.toggle { Input::Key(k) => winio::down(k), Input::Pad(o) => pad_down(&phys, o) };
-        if t && !toggle_was { s.on.fetch_xor(true, Relaxed); }
+        // a hotkey just recorded is still held down: that press must not switch padmimic on
+        if t && !toggle_was && st.toggle == toggle_input { s.on.fetch_xor(true, Relaxed); }
+        toggle_input = st.toggle;
         toggle_was = t;
 
+        if s.restart.swap(false, Relaxed) { eng.restart() }
         let set_cmd = s.set_cmd.lock().unwrap().take();
         let on = s.on.load(Relaxed);
         let now = t0.elapsed().as_millis() as u64;
@@ -1233,12 +1280,16 @@ fn run(s: Arc<Shared>) {
         };
         if !events.is_empty() { s.events.lock().unwrap().append(&mut events) }
         if g != last {
-            if let Some(pad) = &mut pad {
-                let _ = pad.update(&g);
-                virt_wait.get_or_insert_with(Instant::now);
-                *OUT.lock().unwrap() = Some(g);
-            }
             last = g;
+            if let Some(v) = &mut pad {
+                if v.update(&g).is_ok() {
+                    virt_wait.get_or_insert_with(Instant::now);
+                    *OUT.lock().unwrap() = Some(g);
+                } else {
+                    // the driver was restarted or updated: this pad is dead, plug in a new one
+                    (pad, slot, virt_wait) = (None, None, None);
+                }
+            }
         }
         if pad.is_none() && last_out_set { *OUT.lock().unwrap() = None }
         last_out_set = pad.is_some();
@@ -1327,6 +1378,7 @@ unsafe fn apply_inputs(hwnd: HWND, want: usize) {
         match (want & 1 != 0, HOOKS.get()) {
             (true, None) => {
                 let hinst = GetModuleHandleW(ptr::null());
+                winio::hooks_start();
                 HOOKS.set(Some((SetWindowsHookExW(WH_KEYBOARD_LL, Some(winio::kb_hook), hinst, 0), SetWindowsHookExW(WH_MOUSE_LL, Some(winio::mouse_hook), hinst, 0))));
             }
             (false, Some((k, m))) => {
@@ -1543,6 +1595,58 @@ mod tests {
         let pad_only = Settings { kb_on: false, ..Settings::default() };
         assert!(run(&pad_only, &mut live, &mut ev).buttons.raw & XButtons::B != 0);
         assert!(!winio::BLOCK[b'K' as usize].load(Relaxed), "keyboard part off: keys reach the game untouched");
+    }
+
+    /// Keys are listed per set: the one that switched must be found again in a set where it has another place or none.
+    #[test]
+    fn keys_switch_sets_without_flicker() {
+        let _one = BLOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const F14: u16 = 0x7D;
+        let press = |v: bool| winio::DOWN[F14 as usize].store(v, Relaxed);
+        for cond in [SetCond::WhileHeld, SetCond::TwoWay] {
+            for elsewhere in [false, true] {
+                let mut p = Profile::default();
+                // on the pad = swallowed, so the test decides through DOWN whether it is held
+                p.sets[0].keys.push(KeyBind { vk: F14, btn: Button { set: Some((1, cond)), ..Button::out(Act::Pad(Out::A)) } });
+                p.sets[1].keys.push(KeyBind { vk: 0x7E, btn: Button::out(Act::Pad(Out::B)) });
+                // two-way needs the key in both sets to see it while swallowed
+                if elsewhere || cond == SetCond::TwoWay { p.sets[1].keys.push(KeyBind { vk: F14, btn: Button::out(Act::Pad(Out::X)) }) }
+                let (mut e, st, mut live, mut ev, mut t) = (Engine::new(), Settings::default(), Live::default(), vec![], 0);
+                let mut run = |e: &mut Engine| -> Vec<usize> {
+                    (0..5).map(|_| { t += 1; e.tick(&p, &st, &XGamepad::default(), true, t, 1.0, None, &mut live, &mut ev); e.set }).collect()
+                };
+                press(false);
+                assert_eq!(run(&mut e), [0; 5]);
+                press(true);
+                let held = run(&mut e);
+                press(false);
+                let released = run(&mut e);
+                if cond == SetCond::WhileHeld {
+                    assert_eq!((held, released), (vec![1; 5], vec![0; 5]), "elsewhere: {elsewhere}");
+                } else {
+                    assert_eq!((held, released), (vec![0; 5], vec![1; 5]));
+                    press(true);
+                    assert_eq!(run(&mut e), [1; 5]);
+                    press(false);
+                    assert_eq!(run(&mut e), [0; 5], "same key switches back");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn another_profile_starts_clean() {
+        let _one = BLOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = Profile::default();
+        p.sets[2].buttons[0] = Button { toggle: true, ..Button::out(Act::Pad(Out::B)) };
+        let (mut e, st, mut live, mut ev) = (Engine::new(), Settings::default(), Live::default(), vec![]);
+        let (a, none) = (XGamepad { buttons: XButtons(XButtons::A), ..Default::default() }, XGamepad::default());
+        e.tick(&p, &st, &none, true, 0, 1.0, Some(2), &mut live, &mut ev);
+        e.tick(&p, &st, &a, true, 1, 1.0, None, &mut live, &mut ev);
+        assert_eq!(e.tick(&p, &st, &none, true, 2, 1.0, None, &mut live, &mut ev).buttons.raw, XButtons::B, "toggled on");
+        e.restart();
+        p.sets[0] = p.sets[2].clone();
+        assert_eq!((e.set, e.tick(&p, &st, &none, true, 3, 1.0, None, &mut live, &mut ev).buttons.raw), (0, 0));
     }
 
     #[test]

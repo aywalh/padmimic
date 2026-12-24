@@ -355,7 +355,37 @@ impl Profile {
         if let Some(dir) = std::path::Path::new(path).parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self).unwrap())
+        write_whole(path, &serde_json::to_string_pretty(self).unwrap())
+    }
+}
+
+/// Replace a file in one go: a crash or power cut while writing leaves the old one, never half a file.
+fn write_whole(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = format!("{path}.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// Changes not saved when padmimic closed (also for an update): the next start brings them back.
+#[derive(Serialize, Deserialize)]
+pub struct Draft {
+    pub path: String,
+    pub profile: Profile,
+}
+
+impl Draft {
+    pub const FILE: &str = "unsaved.json";
+    pub fn save(self) {
+        let _ = write_whole(Self::FILE, &serde_json::to_string_pretty(&self).unwrap());
+    }
+    pub fn take() -> Option<Self> {
+        let d = serde_json::from_str(&std::fs::read_to_string(Self::FILE).ok()?).ok();
+        let _ = std::fs::remove_file(Self::FILE);
+        d
     }
 }
 
@@ -474,10 +504,55 @@ pub const SETTINGS_FILE: &str = "settings.json";
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(SETTINGS_FILE).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        Self::load_from(SETTINGS_FILE)
+    }
+    fn load_from(path: &str) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            // unreadable (edited by hand, newer version): the next save would wipe it, so keep a copy
+            let _ = std::fs::copy(path, format!("{path}.bad"));
+            Self::default()
+        })
     }
     pub fn save(&self) {
-        let _ = std::fs::write(SETTINGS_FILE, serde_json::to_string_pretty(self).unwrap());
+        let _ = write_whole(SETTINGS_FILE, &serde_json::to_string_pretty(self).unwrap());
+    }
+}
+
+/// A profile name as a file name: what Windows forbids (and folder separators) becomes "_".
+pub fn file_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_replaced_whole_and_broken_settings_kept() {
+        // a profile needs more stack than a test thread has; the app gets it from build.rs
+        std::thread::Builder::new().stack_size(8 << 20).spawn(files).unwrap().join().unwrap();
+    }
+
+    fn files() {
+        let d = std::env::temp_dir().join(format!("padmimic-model-test-{}", std::process::id()));
+        let f = |n: &str| d.join(n).display().to_string();
+        let p = Profile { name: "x".into(), ..Profile::default() };
+        p.save(&f("sub/p.json")).unwrap();
+        p.save(&f("sub/p.json")).unwrap(); // over an existing file
+        assert!(Profile::load(&f("sub/p.json")) == Some(p) && !d.join("sub/p.json.tmp").exists());
+        std::fs::write(f("s.json"), "{ \"lang\": \"de\", oops").unwrap();
+        assert!(Settings::load_from(&f("s.json")) == Settings::default());
+        assert!(std::fs::read_to_string(f("s.json.bad")).unwrap().contains("oops"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn profile_names_become_safe_file_names() {
+        assert_eq!(file_name(" Need for Speed: Heat "), "Need for Speed_ Heat");
+        assert_eq!(file_name(r"..\a/b."), ".._a_b");
+        assert_eq!(file_name("Übung 原神"), "Übung 原神");
+        assert_eq!(file_name("..."), "");
     }
 }
 

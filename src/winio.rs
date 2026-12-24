@@ -11,6 +11,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 /// Keys the hooks swallow: they go to the game only through the virtual pad, never twice.
 pub static BLOCK: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+/// Keys whose current press was swallowed: the release must share the press's fate. Swallowing only the release
+/// (key held while padmimic is switched on) would leave the key stuck down in the game.
+static EATEN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+
+/// The hooks are about to start: keys already held went to the game before, and nothing is swallowed yet.
+pub fn hooks_start() {
+    for vk in 0..256 {
+        DOWN[vk].store(vk > 0 && unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }, Relaxed);
+        EATEN[vk].store(false, Relaxed);
+    }
+}
 
 pub fn down(vk: u16) -> bool {
     let i = vk as usize & 0xFF;
@@ -21,11 +32,18 @@ pub fn down(vk: u16) -> bool {
 fn hook_key(vk: u32, is_down: bool) -> bool {
     let generic = match vk { 0xA0 | 0xA1 => 0x10, 0xA2 | 0xA3 => 0x11, 0xA4 | 0xA5 => 0x12, v => v };
     let (a, b) = (vk as usize & 0xFF, generic as usize & 0xFF);
-    DOWN[a].store(is_down, Relaxed);
-    DOWN[b].store(is_down, Relaxed);
-    if !(BLOCK[a].load(Relaxed) || BLOCK[b].load(Relaxed)) { return false }
-    // never swallow input meant for padmimic's own window, or it can't be clicked while on
-    !own_foreground()
+    let was = DOWN[a].swap(is_down, Relaxed);
+    if a != b {
+        // left and right share the generic key: it stays down while the other one is still held
+        let other = match vk { 0xA0..=0xA5 => a ^ 1, _ => a };
+        DOWN[b].store(is_down || DOWN[other].load(Relaxed), Relaxed);
+    }
+    if is_down && !was {
+        // never swallow input meant for padmimic's own window, or it can't be clicked while on
+        EATEN[a].store((BLOCK[a].load(Relaxed) || BLOCK[b].load(Relaxed)) && !own_foreground(), Relaxed);
+    }
+    // auto-repeat and release follow the press
+    if is_down { EATEN[a].load(Relaxed) } else { EATEN[a].swap(false, Relaxed) }
 }
 
 /// One of padmimic's windows (main, settings, overlay) is in front. Keys typed anywhere else are never shown.
@@ -80,12 +98,21 @@ fn is_extended(vk: u16) -> bool {
     matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5)
 }
 
+/// Scan code of a key and whether it needs the extended (E0) prefix. Without the prefix the media keys
+/// are other keys: "volume mute" has the scan code of D. (0, false) = send the virtual key only.
+fn scan_code(vk: u16) -> (u16, bool) {
+    // Print Screen and Pause have special sequences that no single scan code stands for
+    if matches!(vk, 0x13 | 0x2C) { return (0, false) }
+    let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+    (sc as u16 & 0xFF, is_extended(vk) || sc >> 8 == 0xE0)
+}
+
 fn key_input(vk: u16, up: bool) -> INPUT {
     // scancodes: games reading raw/DirectInput ignore VK-only events
-    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let (scan, extended) = scan_code(vk);
     let mut flags = if scan != 0 { KEYEVENTF_SCANCODE } else { 0 };
     if up { flags |= KEYEVENTF_KEYUP }
-    if is_extended(vk) { flags |= KEYEVENTF_EXTENDEDKEY }
+    if extended { flags |= KEYEVENTF_EXTENDEDKEY }
     let mut i: INPUT = unsafe { mem::zeroed() };
     i.r#type = INPUT_KEYBOARD;
     i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 };
@@ -171,6 +198,7 @@ pub fn key_name(vk: u16) -> String {
         0x25 => "←", 0x26 => "↑", 0x27 => "→", 0x28 => "↓", 0x2C => "Print", 0x2D => "Ins", 0x2E => "Del",
         0x5B => "Win", 0x5C => "Win R", 0x5D => "Menu", 0x90 => "Num", 0x91 => "Scroll",
         0xA0 => "Shift L", 0xA1 => "Shift R", 0xA2 => "Ctrl L", 0xA3 => "Ctrl R", 0xA4 => "Alt", 0xA5 => "AltGr",
+        0xAD => "Mute", 0xAE => "Volume −", 0xAF => "Volume +", 0xB0 => "Next track", 0xB1 => "Previous track", 0xB2 => "Stop", 0xB3 => "Play / Pause",
         0x6A => "Num *", 0x6B => "Num +", 0x6D => "Num -", 0x6E => "Num ,", 0x6F => "Num /",
         _ => "",
     };
@@ -184,9 +212,9 @@ pub fn key_name(vk: u16) -> String {
             return c.to_lowercase().to_string();
         }
     }
-    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as i32;
+    let (scan, extended) = scan_code(vk);
     let mut buf = [0u16; 32];
-    let n = unsafe { GetKeyNameTextW(scan << 16, buf.as_mut_ptr(), 32) };
+    let n = unsafe { GetKeyNameTextW((scan as i32) << 16 | (extended as i32) << 24, buf.as_mut_ptr(), 32) };
     if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { format!("VK {vk:#04x}") }
 }
 
@@ -250,6 +278,16 @@ exit $p.ExitCode"
         12 | 1223 | 1602 => Err("ViGEmBus: admin prompt declined or cancelled".into()),
         c => Err(format!("ViGEmBus installer error {c}")),
     }
+}
+
+/// True if this is the only running padmimic (waits up to `wait_ms` for another one to close). Two at once would
+/// press every key twice and overwrite each other's settings.
+pub fn only_instance(wait_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    // never released by hand: Windows does it when the process ends
+    let m = unsafe { CreateMutexW(ptr::null(), 0, windows_sys::w!("Local\\padmimic")) };
+    m.is_null() || unsafe { WaitForSingleObject(m, wait_ms) } != WAIT_TIMEOUT
 }
 
 /// Start with Windows via HKCU Run key.
@@ -415,6 +453,45 @@ pub fn overlay_hit_test(title: &str, rectangles: Option<Vec<[i32; 4]>>) -> bool 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_release_shares_the_fate_of_its_press() {
+        use super::{BLOCK, DOWN, Relaxed, hook_key};
+        const F13: u32 = 0x7C; // no other test uses it
+        let k = F13 as usize;
+        // held before padmimic was switched on: the game saw the press, so it must see the release
+        assert!(!hook_key(F13, true));
+        BLOCK[k].store(true, Relaxed);
+        assert!(!hook_key(F13, true), "auto-repeat still passes");
+        assert!(!hook_key(F13, false), "swallowing only the release leaves the key stuck");
+        // pressed while on, switched off before the release: neither reaches the game
+        assert!(hook_key(F13, true) && DOWN[k].load(Relaxed));
+        BLOCK[k].store(false, Relaxed);
+        assert!(hook_key(F13, false) && !DOWN[k].load(Relaxed));
+        assert!(!hook_key(F13, true) && !hook_key(F13, false));
+    }
+
+    #[test]
+    fn one_shift_released_keeps_the_generic_key_down() {
+        use super::{DOWN, Relaxed, hook_key};
+        for (l, r, both) in [(0xA0, 0xA1, 0x10), (0xA2, 0xA3, 0x11), (0xA4, 0xA5, 0x12)] {
+            hook_key(l, true);
+            hook_key(r, true);
+            hook_key(l, false);
+            assert!(DOWN[both].load(Relaxed));
+            hook_key(r, false);
+            assert!(!DOWN[both].load(Relaxed));
+        }
+    }
+
+    #[test]
+    fn media_and_arrow_keys_are_extended() {
+        for vk in [0xAD, 0xAE, 0xAF, 0xB0, 0xB3, 0x25, 0x2E, 0xA3] { assert!(super::scan_code(vk).1, "{vk:#x}: {:x?}", super::scan_code(vk)) }
+        for vk in [b'D' as u16, 0x20, 0xA0, 0x61] {
+            let (scan, ext) = super::scan_code(vk);
+            assert!(scan != 0 && !ext, "{vk:#x}");
+        }
+    }
+
     #[test]
     fn punctuation_keys_get_their_character() {
         // physical positions right of M: , . on every common layout

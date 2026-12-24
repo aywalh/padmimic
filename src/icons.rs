@@ -5,7 +5,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, vec2
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Icon { Pad, Keyboard, Gear, Gauge, Info, Up, Bolt, Swap, More, Back, Chevron, Close, Trash, Mouse, Palette, Globe, Apps, Chip, Check, Sliders, PopOut }
+pub enum Icon { Pad, Keyboard, Gear, Gauge, Info, Up, Bolt, Swap, More, Back, Chevron, Close, Trash, Mouse, Palette, Globe, Apps, Chip, Check, Sliders, PopOut, Undo, Redo }
 
 /// Points on a circle arc; angles in turns, 0 = up, clockwise.
 fn arc(c: Pos2, r: f32, from: f32, to: f32) -> Vec<Pos2> {
@@ -123,6 +123,14 @@ pub fn draw(p: &Painter, icon: Icon, r: Rect, col: Color32) {
                 line(&[(2.8, v), (6.0, v)]);
                 line(&[(18.0, v), (21.2, v)]);
             }
+        }
+        Icon::Undo | Icon::Redo => {
+            let x = |v: f32| if icon == Icon::Undo { v } else { 24.0 - v };
+            line(&[(x(8.5), 4.5), (x(4.0), 9.0), (x(8.5), 13.5)]);
+            let mut pts = vec![at(x(4.0), 9.0)];
+            pts.extend((0..=16).map(|i| { let a = i as f32 / 16.0 * TAU / 2.0; at(x(14.5 + a.sin() * 5.2), 14.2 - a.cos() * 5.2) }));
+            pts.push(at(x(9.0), 19.4));
+            p.add(Shape::line(pts, s));
         }
         Icon::Check => line(&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]),
         Icon::Sliders => {

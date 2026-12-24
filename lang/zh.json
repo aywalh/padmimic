@@ -363,5 +363,10 @@
   "Animated": "动态",
   "No matching controllers.": "没有匹配的控制器。",
   "Add a folder with a skin.json and its images to the skins folder. Your own skins appear alongside the included controller designs.": "将包含 skin.json 和图片的文件夹添加到皮肤文件夹。自定义皮肤会与内置控制器设计一起显示。",
-  "Match controller colours": "匹配控制器配色"
+  "Match controller colours": "匹配控制器配色",
+  "Undo": "撤销",
+  "Redo": "重做",
+  "Unsaved changes restored": "已恢复未保存的更改",
+  "A profile with this name exists and will be replaced.": "已有同名配置文件，将被替换。",
+  "Profile “{}” loaded · Ctrl+Z brings your unsaved changes back": "已加载配置“{}” · 按 Ctrl+Z 恢复未保存的更改"
 }

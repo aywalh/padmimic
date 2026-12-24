@@ -44,6 +44,18 @@ pub fn apply_taskbar_icon() -> bool {
     }
 }
 
+/// Bring the padmimic that is already running to the front, as if its tray icon was clicked.
+pub fn show_running() {
+    unsafe {
+        let window = FindWindowW(w!("PadmimicNotificationIcon"), ptr::null());
+        if window.is_null() { return; }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        AllowSetForegroundWindow(pid);
+        PostMessageW(window, CALLBACK, 0, WM_LBUTTONUP as LPARAM);
+    }
+}
+
 pub struct Tray {
     window: HWND,
     icon: HICON,

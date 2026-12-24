@@ -82,14 +82,23 @@ pub fn trf(en: &str, args: &[&dyn Display]) -> String {
     out
 }
 
-/// Language of where the user is (Windows region, then the Windows display language). Only local
-/// settings are read; nothing leaves the PC.
+/// The language Windows is shown in: the user can read that one. Only if padmimic does not speak it, the
+/// language of the Windows region. Only local settings are read; nothing leaves the PC.
 pub fn system() -> Option<usize> {
-    use windows_sys::Win32::Globalization::{GetUserDefaultGeoName, GetUserDefaultLocaleName};
+    use windows_sys::Win32::Globalization::{GetUserDefaultGeoName, GetUserDefaultUILanguage, LCIDToLocaleName};
     let mut buf = [0u16; 85];
+    let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, buf.as_mut_ptr(), buf.len() as i32, 0) };
+    let display = if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { String::new() };
     let n = unsafe { GetUserDefaultGeoName(buf.as_mut_ptr(), buf.len() as i32) };
     let region = if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { String::new() };
-    let by_region = match region.as_str() {
+    pick(&display, &region)
+}
+
+/// `display`: locale name such as "de-DE"; `region`: country code such as "MA".
+fn pick(display: &str, region: &str) -> Option<usize> {
+    let lang = display.split('-').next().unwrap_or("");
+    if let Some(id) = id_of(if lang == "tl" { "fil" } else { lang }) { return Some(id) }
+    let by_region = match region {
         "DE" | "AT" | "CH" | "LI" | "LU" => Some("de"),
         "JP" => Some("ja"),
         "CN" | "TW" | "HK" | "MO" | "SG" => Some("zh"),
@@ -99,11 +108,7 @@ pub fn system() -> Option<usize> {
         "SA" | "AE" | "EG" | "QA" | "KW" | "BH" | "OM" | "JO" | "LB" | "IQ" | "SY" | "YE" | "LY" | "TN" | "DZ" | "MA" | "SD" | "PS" => Some("ar"),
         _ => None,
     };
-    if let Some(c) = by_region { return id_of(c) }
-    let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-    let locale = if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { return None };
-    let lang = locale.split('-').next().unwrap_or("");
-    id_of(if lang == "tl" { "fil" } else { lang })
+    by_region.and_then(id_of)
 }
 
 /// egui (HarfBuzz) joins Arabic letters and mirrors each Arabic word itself, but lays a line out
@@ -145,6 +150,16 @@ fn rtl(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggests_the_language_windows_is_shown_in() {
+        let code = |d, r| pick(d, r).map(|i| LANGS[i].0);
+        assert_eq!(code("de-DE", "MA"), Some("de")); // German Windows, region Morocco: not Arabic
+        assert_eq!(code("en-US", "JP"), Some("en"));
+        assert_eq!(code("tl-PH", "US"), Some("fil"));
+        assert_eq!(code("fr-FR", "MA"), Some("ar"));
+        assert_eq!(code("fr-FR", "FR"), None);
+    }
 
     #[test]
     fn fallback_format_and_rtl() {
