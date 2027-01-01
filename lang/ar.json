@@ -360,7 +360,6 @@
   "Medium": "متوسط",
   "Large": "كبير",
   "Search controllers…": "ابحث عن وحدة تحكم…",
-  "Animated": "متحرك",
   "No matching controllers.": "لا توجد وحدات تحكم مطابقة.",
   "Add a folder with a skin.json and its images to the skins folder. Your own skins appear alongside the included controller designs.": "أضف مجلداً يحتوي على skin.json وصوره إلى مجلد السمات. تظهر سماتك إلى جانب تصميمات وحدات التحكم المضمنة.",
   "Match controller colours": "مطابقة ألوان وحدة التحكم",

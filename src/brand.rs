@@ -1,5 +1,5 @@
 //! Original vector mark: two mirrored P's.
-use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke, pos2, vec2};
+use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke, Vec2, pos2, vec2};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::OnceLock;
 
@@ -8,6 +8,9 @@ pub const DRAW_SECONDS: f32 = 0.30;
 /// Start screen: the mark draws in the middle, then the screen fades out.
 pub const SPLASH_SECONDS: f32 = 0.67;
 const FADE_FROM: f32 = 0.42;
+
+/// Size of the drawn lines at `scale` 1.0.
+pub const INK: Vec2 = vec2(37.0, 32.0);
 
 /// The two-P mark centred on `center`; `scale` 1.0 is about 41 x 42 points. `seconds` since it began drawing.
 pub fn mark(p: &Painter, center: Pos2, scale: f32, ink: Color32, seconds: f32) {

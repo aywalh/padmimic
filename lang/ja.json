@@ -360,7 +360,6 @@
   "Medium": "中",
   "Large": "大",
   "Search controllers…": "コントローラーを検索…",
-  "Animated": "アニメーション",
   "No matching controllers.": "一致するコントローラーはありません。",
   "Add a folder with a skin.json and its images to the skins folder. Your own skins appear alongside the included controller designs.": "skin.json と画像を含むフォルダーをスキンフォルダーに追加してください。独自のスキンは内蔵のコントローラーデザインと一緒に表示されます。",
   "Match controller colours": "コントローラーの色に合わせる",

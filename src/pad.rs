@@ -1,4 +1,4 @@
-//! Captured controller artwork in Padmimic's own UI. No website code runs in the app.
+//! Padmimic's own controller artwork (rendered by tools/controllers) with live input on top.
 use crate::i18n::tr;
 use crate::model::Stick;
 use crate::ui::{anim, bold, mono, pal};
@@ -6,12 +6,9 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, pos2,
     vec2,
 };
-use image::AnimationDecoder;
 use std::{
     collections::VecDeque,
-    io::Cursor,
-    sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 use vigem_client::{XButtons, XGamepad};
 
@@ -32,7 +29,6 @@ pub struct Model {
     controls: &'static [u8],
     accent: [u8; 3],
     part_luma: [u8; 17],
-    animation: Option<&'static [u8]>,
 }
 include!("controller_catalog.rs");
 
@@ -59,13 +55,10 @@ impl Model {
             Layout::Xbox => "Xbox",
         }
     }
-    pub fn animated(&self) -> bool {
-        self.animation.is_some()
-    }
 }
 
 /// Stable IDs take precedence over the old numeric preference. Legacy Switch Pro falls back
-/// to DualSense because the captured catalog contains no Nintendo artwork.
+/// to DualSense because the catalog contains no Nintendo artwork.
 pub fn is_auto(id: &str, legacy: u8) -> bool {
     id == "auto" || (id.is_empty() && legacy == 0)
 }
@@ -117,7 +110,7 @@ impl Layout {
                 menus: [(278., 170.), (521., 170.)],
                 home: (400., 295.),
                 triggers: [(235., 96.), (562., 96.)],
-                trigger_bounds: (67., 124.),
+                trigger_bounds: (68., 131.),
                 bumpers: [(240., 147.), (556., 147.)],
             },
             Self::DualShock => Geometry {
@@ -129,7 +122,7 @@ impl Layout {
                 menus: [(293., 183.), (506., 183.)],
                 home: (400., 309.),
                 triggers: [(242., 106.), (558., 106.)],
-                trigger_bounds: (80., 132.),
+                trigger_bounds: (80., 137.),
                 bumpers: [(242., 147.), (558., 147.)],
             },
             Self::Xbox => Geometry {
@@ -141,7 +134,7 @@ impl Layout {
                 menus: [(362., 218.), (438., 218.)],
                 home: (400., 166.),
                 triggers: [(264., 80.), (532., 80.)],
-                trigger_bounds: (43., 120.),
+                trigger_bounds: (43., 121.),
                 bumpers: [(281., 133.), (519., 133.)],
             },
         }
@@ -161,168 +154,65 @@ fn image(bytes: &[u8]) -> egui::ColorImage {
     )
 }
 fn load(ctx: &egui::Context, name: impl Into<String>, pixels: egui::ColorImage) -> TextureHandle {
-    ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR)
+    // mipmaps keep the small symbols clean when the picture is shown far below its own size
+    ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)))
 }
-fn thumbnail_texture(ctx: &egui::Context, mi: usize) -> TextureHandle {
-    let id = egui::Id::new(("controller-thumbnail", mi));
-    if let Some(t) = ctx.data_mut(|d| d.get_temp::<TextureHandle>(id)) {
-        return t;
+fn thumbnail_id(mi: usize) -> egui::Id {
+    egui::Id::new(("controller-thumbnail", mi))
+}
+/// The gallery picture of a design, None until it is decoded. Decoding never runs on the UI thread:
+/// the first request starts one background pass over all designs.
+fn thumbnail_texture(ctx: &egui::Context, mi: usize) -> Option<TextureHandle> {
+    let ready = ctx.data_mut(|d| d.get_temp::<TextureHandle>(thumbnail_id(mi)));
+    let started = egui::Id::new("controller-thumbnails-started");
+    if ready.is_none() && !ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(started), true)) {
+        let (ctx, view) = (ctx.clone(), ctx.viewport_id());
+        std::thread::spawn(move || {
+            for (mi, model) in MODELS.iter().enumerate() {
+                let t = load(&ctx, format!("controller-thumb-{mi}"), image(model.thumbnail));
+                ctx.data_mut(|d| d.insert_temp(thumbnail_id(mi), t));
+                ctx.request_repaint_of(view);
+            }
+        });
     }
-    let t = load(
-        ctx,
-        format!("controller-thumb-{mi}"),
-        image(MODELS[mi].thumbnail),
-    );
-    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
-    t
+    ready
 }
 
-struct Clip {
-    frames: Vec<(f64, egui::ColorImage)>,
-    duration: f64,
-}
-fn decode_clip(bytes: &'static [u8]) -> Result<Clip, String> {
-    let decoder =
-        image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    // WebP encoders collapse a constant video preview into an ordinary still image.
-    if !decoder.has_animation() {
-        return Ok(Clip {
-            frames: vec![(1.0, image(bytes))],
-            duration: 1.0,
-        });
-    }
-    let mut frames = Vec::new();
-    let mut duration = 0.;
-    for frame in decoder.into_frames() {
-        let frame = frame.map_err(|e| e.to_string())?;
-        let (num, den) = frame.delay().numer_denom_ms();
-        duration += (num as f64 / den.max(1) as f64 / 1000.).max(0.01);
-        let im = frame.into_buffer();
-        frames.push((
-            duration,
-            egui::ColorImage::from_rgba_unmultiplied(
-                [im.width() as usize, im.height() as usize],
-                im.as_raw(),
-            ),
-        ));
-    }
-    if frames.is_empty() {
-        return Err("empty controller animation".into());
-    }
-    Ok(Clip { frames, duration })
-}
-struct Entry {
-    mi: usize,
-    body: TextureHandle,
-    controls: TextureHandle,
-    still: egui::ColorImage,
-    clip: Option<Clip>,
-    receiver: Option<mpsc::Receiver<Result<Clip, String>>>,
-    attempted: bool,
-    frame: Option<usize>,
-}
-type Cache = Arc<Mutex<VecDeque<Entry>>>;
-fn player(ctx: &egui::Context, mi: usize, animated: bool) -> (TextureHandle, TextureHandle) {
-    let id = egui::Id::new("controller-playback-cache");
-    let cache = ctx
-        .data_mut(|d| d.get_temp::<Cache>(id))
-        .unwrap_or_else(|| {
-            let c = Cache::default();
-            ctx.data_mut(|d| d.insert_temp(id, c.clone()));
-            c
-        });
-    let mut cache = cache.lock().unwrap();
-    let index = cache.iter().position(|e| e.mi == mi);
-    let mut entry = if let Some(i) = index {
-        cache.remove(i).unwrap()
-    } else {
-        let still = image(MODELS[mi].body);
-        Entry {
-            mi,
-            body: load(ctx, format!("controller-body-{mi}"), still.clone()),
-            controls: load(
-                ctx,
-                format!("controller-controls-{mi}"),
-                image(MODELS[mi].controls),
-            ),
-            still,
-            clip: None,
-            receiver: None,
-            attempted: false,
-            frame: None,
+type Artwork = (TextureHandle, TextureHandle);
+type Cache = Arc<Mutex<VecDeque<(usize, Option<Artwork>)>>>;
+/// Body and control atlas of a design, None while they are decoded in the background.
+/// Only the selected and the hovered one stay on the graphics card.
+fn artwork(ctx: &egui::Context, mi: usize) -> Option<Artwork> {
+    let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Cache>(egui::Id::new("controller-artwork")).clone());
+    let mut entries = cache.lock().unwrap();
+    let entry = match entries.iter().position(|e| e.0 == mi) {
+        Some(i) => entries.remove(i).unwrap(),
+        None => {
+            let (ctx, view, cache) = (ctx.clone(), ctx.viewport_id(), cache.clone());
+            std::thread::spawn(move || {
+                let body = load(&ctx, format!("controller-body-{mi}"), image(MODELS[mi].body));
+                let controls = load(&ctx, format!("controller-controls-{mi}"), image(MODELS[mi].controls));
+                if let Some(entry) = cache.lock().unwrap().iter_mut().find(|e| e.0 == mi) {
+                    entry.1 = Some((body, controls));
+                }
+                ctx.request_repaint_of(view);
+            });
+            (mi, None)
         }
     };
-    if animated && !entry.attempted {
-        if let Some(bytes) = MODELS[mi].animation {
-            // At most one background decode, even when rapidly moving across cards.
-            static DECODING: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if DECODING
-                .compare_exchange(
-                    false,
-                    true,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                entry.attempted = true;
-                let (tx, rx) = mpsc::channel();
-                entry.receiver = Some(rx);
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let result = decode_clip(bytes);
-                    let _ = tx.send(result);
-                    DECODING.store(false, std::sync::atomic::Ordering::Release);
-                    ctx.request_repaint();
-                });
-            }
-        } else {
-            entry.attempted = true;
-        }
-    }
-    if let Some(rx) = &entry.receiver {
-        match rx.try_recv() {
-            Ok(result) => {
-                entry.clip = result.ok();
-                entry.receiver = None;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => entry.receiver = None,
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
-    }
-    if let Some(clip) = &entry.clip {
-        if animated {
-            let time = ctx.input(|i| i.time).rem_euclid(clip.duration);
-            let frame = clip
-                .frames
-                .iter()
-                .position(|(end, _)| *end > time)
-                .unwrap_or(0);
-            if entry.frame != Some(frame) {
-                entry
-                    .body
-                    .set(clip.frames[frame].1.clone(), egui::TextureOptions::LINEAR);
-                entry.frame = Some(frame);
-            }
-            if clip.frames.len() > 1 {
-                // Wake for the next source frame instead of polling at a fixed 12.5 Hz.
-                let delay = (clip.frames[frame].0 - time).max(0.001);
-                ctx.request_repaint_after(Duration::from_secs_f64(delay));
-            }
-        } else if entry.frame.take().is_some() {
-            entry
-                .body
-                .set(entry.still.clone(), egui::TextureOptions::LINEAR);
-        }
-    }
-    let result = (entry.body.clone(), entry.controls.clone());
-    cache.push_front(entry);
-    // Selected preview + hovered card only; no animation textures for offscreen cards.
-    cache.truncate(2);
+    let result = entry.1.clone();
+    entries.push_front(entry);
+    entries.truncate(2);
     result
 }
-
+#[cfg(test)]
+pub(crate) fn wait_for_artwork(ctx: &egui::Context, mi: usize) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while artwork(ctx, mi).is_none() {
+        assert!(std::time::Instant::now() < end, "artwork {mi} never arrived");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
 fn soft_glow_pixels() -> egui::ColorImage {
     let mut rgba = Vec::with_capacity(256 * 256 * 4);
     for y in 0..256 {
@@ -355,27 +245,12 @@ fn frame(r: Rect) -> (Pos2, f32, Rect) {
     (rect.min - vec2(112., 20.) * k, k, rect)
 }
 pub fn thumbnail(p: &Painter, r: Rect, mi: usize) {
-    let p = &p.with_clip_rect(r.intersect(p.clip_rect()));
     glow(p, r, mi);
+    let p = &p.with_clip_rect(r.intersect(p.clip_rect()));
     let (_, _, r) = frame(r);
-    p.image(thumbnail_texture(p.ctx(), mi).id(), r, uv(), Color32::WHITE);
-    neutral_home_button(p, r, MODELS[mi].layout);
-}
-
-// A neutral physical home button covers the manufacturer emblem at render time.
-// Source artwork and its provenance remain intact, including animated frames.
-fn neutral_home_button(p: &Painter, r: Rect, layout: Layout) {
-    let (o, k, _) = frame(r);
-    let (x, y) = layout.geometry().home;
-    let center = o + vec2(x, y) * k;
-    let radius = match layout {
-        Layout::DualSense => 16.,
-        Layout::DualShock => 13.,
-        Layout::Xbox => 22.,
-    } * k;
-    p.circle_filled(center, radius, Color32::from_rgb(39, 41, 43));
-    p.circle_filled(center + vec2(0., 0.8 * k), radius * 0.90, Color32::from_rgb(20, 22, 24));
-    p.circle_stroke(center, radius * 0.93, Stroke::new((0.65 * k).max(0.3), Color32::from_rgb(48, 50, 52)));
+    if let Some(t) = thumbnail_texture(p.ctx(), mi) {
+        p.image(t.id(), r, uv(), Color32::WHITE);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -462,9 +337,14 @@ fn paint_controller(p: &Painter, r: Rect, mi: usize, g: &XGamepad, out: Option<&
     let p = &p.with_clip_rect(r.intersect(p.clip_rect()));
     let (o, k, rect) = frame(r);
     let at = |(x, y): (f32, f32)| o + vec2(x, y) * k;
-    let (body, controls) = player(p.ctx(), mi, crate::ui::motion());
+    let Some((body, controls)) = artwork(p.ctx(), mi) else {
+        // a few frames at most: show the gallery picture if it is already there
+        if let Some(t) = p.ctx().data_mut(|d| d.get_temp::<TextureHandle>(thumbnail_id(mi))) {
+            p.image(t.id(), rect, uv(), Color32::WHITE);
+        }
+        return;
+    };
     p.image(body.id(), rect, uv(), Color32::WHITE);
-    neutral_home_button(p, rect, MODELS[mi].layout);
     let model = &MODELS[mi];
     let geo = model.layout.geometry();
     let accent = model.color();
@@ -482,8 +362,9 @@ fn paint_controller(p: &Painter, r: Rect, mi: usize, g: &XGamepad, out: Option<&
             let style = press_style(model, i);
             button_ring(p, c + vec2(0., 1.2), radius * 0.94, style.fill, accent);
             let c = c + vec2(0., 1.2);
-            let s = 6.5 * k;
-            let st = Stroke::new((1.5 * k).max(1.), style.ink);
+            // same proportions as the symbols in tools/controllers/build.py, relative to the cap radius
+            let s = 16.6 * k;
+            let st = Stroke::new((1.9 * k).max(1.), style.ink);
             match model.layout {
                 Layout::Xbox => {
                     p.text(
@@ -496,26 +377,27 @@ fn paint_controller(p: &Painter, r: Rect, mi: usize, g: &XGamepad, out: Option<&
                 }
                 _ => match i {
                     0 => {
+                        let s = s * 0.46;
                         p.line_segment([c + vec2(-s, -s), c + vec2(s, s)], st);
                         p.line_segment([c + vec2(-s, s), c + vec2(s, -s)], st);
                     }
                     1 => {
-                        p.circle_stroke(c, s, st);
+                        p.circle_stroke(c, s * 0.6, st);
                     }
                     2 => {
                         p.rect_stroke(
-                            Rect::from_center_size(c, vec2(s * 1.7, s * 1.7)),
-                            0.,
+                            Rect::from_center_size(c, vec2(s * 0.98, s * 0.98)),
+                            0.8 * k,
                             st,
-                            egui::StrokeKind::Inside,
+                            egui::StrokeKind::Middle,
                         );
                     }
                     _ => {
                         p.add(Shape::closed_line(
                             vec![
-                                c + vec2(0., -s),
-                                c + vec2(s, s * 0.8),
-                                c + vec2(-s, s * 0.8),
+                                c + vec2(0., -0.66 * s),
+                                c + vec2(0.62 * s, 0.4 * s),
+                                c + vec2(-0.62 * s, 0.4 * s),
                             ],
                             st,
                         ));
@@ -722,6 +604,17 @@ pub(crate) fn controller(
 ) {
     controller_sized(ui, model, g, out, sticks, trail, 440., 0);
 }
+/// The design on its own, reacting to the controller: no dead zones, readings or labels.
+pub(crate) fn design(ui: &mut egui::Ui, mi: usize, g: &XGamepad, maximum_width: f32, sony_extra: u8) {
+    #[cfg(debug_assertions)]
+    let g = &snapshot_input(g);
+    let w = ui.available_width().min(maximum_width);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), w * ASPECT), Sense::hover());
+    let area = Rect::from_center_size(rect.center(), vec2(w, w * ASPECT));
+    paint(ui.painter(), area, mi, g, None);
+    paint_sony_buttons(ui.painter(), area, mi, sony_extra);
+}
+
 pub(crate) fn controller_sized(
     ui: &mut egui::Ui,
     model: u8,
@@ -790,11 +683,13 @@ pub(crate) fn controller_sized(
         g.left_trigger,
         g.right_trigger
     );
+    // narrow cards: shrink the line instead of cutting it off
+    let full = p.layout_no_wrap(line.clone(), mono(11.5), c.weak).size().x;
     p.text(
         pos2(resp.rect.center().x, resp.rect.bottom() - 12.),
         Align2::CENTER_CENTER,
         line,
-        mono(11.5),
+        mono(11.5 * (resp.rect.width() / full).min(1.)),
         c.weak,
     );
     if out.is_some() {
@@ -805,14 +700,14 @@ pub(crate) fn controller_sized(
             FontId::proportional(11.),
             c.amber,
         );
+        p.text(
+            resp.rect.min + vec2(10., 10.),
+            Align2::LEFT_TOP,
+            tr("real"),
+            FontId::proportional(11.),
+            c.acc,
+        );
     }
-    p.text(
-        resp.rect.min + vec2(10., 10.),
-        Align2::LEFT_TOP,
-        tr("real"),
-        FontId::proportional(11.),
-        c.acc,
-    );
 }
 pub(crate) fn paint_model(p: &Painter, _id: egui::Id, r: Rect, mi: usize, g: &XGamepad) {
     paint(p, r, mi, g, None);
@@ -872,11 +767,12 @@ mod tests {
             let atlas = image::load_from_memory(model.controls)
                 .unwrap()
                 .into_rgba8();
-            assert_eq!(atlas.dimensions(), (1280, 128));
+            let cell = atlas.height();
+            assert_eq!(atlas.width(), cell * 10);
             for slot in 2..10 {
                 let alpha: u32 = atlas
                     .enumerate_pixels()
-                    .filter(|(x, _, _)| *x >= slot * 128 && *x < (slot + 1) * 128)
+                    .filter(|(x, _, _)| *x >= slot * cell && *x < (slot + 1) * cell)
                     .map(|(_, _, p)| p[3] as u32)
                     .sum();
                 assert!(alpha > 1000, "{} slot {}", model.id, slot);
@@ -903,16 +799,16 @@ mod tests {
         assert_eq!(restored.accent, 2);
     }
     #[test]
-    fn catalog_covers_the_capture_and_keeps_selection_stable() {
+    fn catalog_matches_its_source_and_keeps_selection_stable() {
         let catalog: serde_json::Value =
             serde_json::from_str(include_str!("../assets/controllers/catalog.json")).unwrap();
-        let captured = catalog["items"].as_array().unwrap();
+        let listed = catalog["items"].as_array().unwrap();
         assert_eq!(MODELS.len(), 39);
-        assert_eq!(captured.len(), MODELS.len());
+        assert_eq!(listed.len(), MODELS.len());
         let mut ids = std::collections::HashSet::new();
         for (i, m) in MODELS.iter().enumerate() {
             assert!(ids.insert(m.id));
-            assert_eq!(captured[i]["id"].as_str(), Some(m.id));
+            assert_eq!(listed[i]["id"].as_str(), Some(m.id));
             let mut settings = crate::model::Settings::default();
             settings.pad_skin = format!("builtin:{}", m.id);
             let restored: crate::model::Settings =
@@ -941,8 +837,15 @@ mod tests {
         assert_eq!(selected_index("builtin:missing", 255), 1);
     }
     #[test]
-    fn shipped_catalog_has_no_animated_controller() {
-        assert!(MODELS.iter().all(|model| !model.animated()));
+    fn gallery_pictures_arrive_without_blocking() {
+        let ctx = egui::Context::default();
+        let start = std::time::Instant::now();
+        assert!(thumbnail_texture(&ctx, 0).is_none(), "the first request must return at once");
+        let end = start + std::time::Duration::from_secs(20);
+        while (0..MODELS.len()).any(|mi| thumbnail_texture(&ctx, mi).is_none()) {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -954,6 +857,7 @@ mod tests {
         pressed.thumb_ry = -17000;
         pressed.buttons.raw = XButtons::LTHUMB | XButtons::RB;
         pressed.right_trigger = 230;
+        wait_for_artwork(&ctx, 1);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_overlay(ui.painter(), Rect::from_min_size(Pos2::ZERO, vec2(576., 500.)), 1, &pressed, 0);
         });
@@ -963,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn live_input_paths_render_and_player_cache_stays_bounded() {
+    fn live_input_paths_render_and_artwork_cache_stays_bounded() {
         let ctx = egui::Context::default();
         crate::ui::set_fonts(&ctx);
         let mut pressed = XGamepad::default();
@@ -975,6 +879,7 @@ mod tests {
         pressed.thumb_rx = i16::MAX;
         pressed.thumb_ry = i16::MIN;
         for mi in 0..3 {
+            wait_for_artwork(&ctx, mi);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 let p = ctx.layer_painter(egui::LayerId::background());
@@ -990,7 +895,7 @@ mod tests {
             output.textures_delta.clear();
         }
         let cache = ctx
-            .data_mut(|d| d.get_temp::<Cache>(egui::Id::new("controller-playback-cache")))
+            .data_mut(|d| d.get_temp::<Cache>(egui::Id::new("controller-artwork")))
             .unwrap();
         assert_eq!(cache.lock().unwrap().len(), 2);
     }
@@ -1022,17 +927,16 @@ pub(crate) fn tile(
         }
         .as_shape(r, 18.0),
     );
-    p.rect_filled(r, 18.0, c.card);
+    p.rect_filled(r, 18.0, c.card.lerp_to_gamma(c.hover, 0.5 * h));
     let stage = egui::Rect::from_min_max(
         r.min + vec2(8.0, 8.0),
         pos2(r.right() - 8.0, r.bottom() - 50.0),
     );
-    p.rect_filled(stage, 13.0, c.idle.lerp_to_gamma(c.hover, 0.5 * h));
     let demo = (resp.hovered() && crate::ui::motion()).then(|| {
         ctx.request_repaint();
         crate::setup::demo(ctx.input(|i| i.time), false).0
     });
-    picture(p, stage.shrink(10.0), demo);
+    picture(&p.with_clip_rect(r.intersect(p.clip_rect())), stage.shrink(4.0), demo);
     let mut title = egui::text::LayoutJob::simple(name.to_owned(), bold(15.0), c.text, w - 32.0);
     title.wrap.max_rows = 1;
     title.wrap.overflow_character = Some('…');
@@ -1076,7 +980,11 @@ pub(crate) fn dev_snapshot(ctx: &egui::Context) {
     let Some(path) = std::env::var_os("PADMIMIC_SNAPSHOT").filter(|p| !p.is_empty()) else {
         return;
     };
-    if ctx.cumulative_frame_nr() == 12 {
+    // after the start animation, once
+    let asked = egui::Id::new("dev-snapshot-asked");
+    if ctx.input(|i| i.time) < 4.0 {
+        ctx.request_repaint();
+    } else if !ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(asked), true)) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
     }
     let screenshot = ctx.input(|i| {

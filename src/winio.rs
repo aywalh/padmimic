@@ -331,7 +331,7 @@ pub fn own_window(title: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
 /// The window must be transparent (egui clears with alpha 0) for it to show. False on Windows 10.
 pub fn set_backdrop(title: &str, kind: i32, dark: bool) -> bool {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
-    use windows_sys::Win32::UI::Controls::MARGINS;
+    use windows_sys::Win32::UI::{Controls::MARGINS, Shell::{RemoveWindowSubclass, SetWindowSubclass}};
     let Some(h) = own_window(title) else { return false };
     unsafe {
         let d: i32 = dark as i32;
@@ -340,6 +340,12 @@ pub fn set_backdrop(title: &str, kind: i32, dark: bool) -> bool {
         // DWM draw its own minimize / maximize / close buttons behind ours
         let m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: if kind == 0 { 0 } else { 32767 } };
         DwmExtendFrameIntoClientArea(h, &m);
+        if kind == 0 {
+            RemoveWindowSubclass(h, Some(keep_glass), 1);
+        } else {
+            SetWindowSubclass(h, Some(keep_glass), 1, 0);
+            DefWindowProcW(h, WM_NCACTIVATE, 1, -1);
+        }
         DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE as u32, &kind as *const i32 as *const _, 4) >= 0
     }
 }
@@ -366,6 +372,34 @@ pub fn round_corners(title: &str) {
     if let Some(h) = own_window(title) {
         let v = DWMWCP_ROUND;
         unsafe { DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &v as *const _ as *const _, 4) };
+    }
+}
+
+/// Let Windows fade this window in and out (on by default), or show and hide it at once.
+pub fn fade_windows(title: &str, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    if let Some(h) = own_window(title) {
+        let off = !on as i32;
+        unsafe { DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED as u32, &off as *const i32 as *const _, 4) };
+    }
+}
+
+/// Hide a window from the screen while it still draws like a visible one.
+pub fn cloak(title: &str, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    if let Some(h) = own_window(title) {
+        let v = on as i32;
+        unsafe { DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, &v as *const i32 as *const _, 4) };
+    }
+}
+
+/// Windows swaps the glass of a window without focus for flat grey, which flickers whenever the focus moves
+/// between our windows. Report it as active to DWM only; the real focus stays untouched.
+unsafe extern "system" fn keep_glass(h: windows_sys::Win32::Foundation::HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        let r = windows_sys::Win32::UI::Shell::DefSubclassProc(h, msg, w, l);
+        if msg == WM_NCACTIVATE && w == 0 { DefWindowProcW(h, WM_NCACTIVATE, 1, -1); }
+        r
     }
 }
 

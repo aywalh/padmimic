@@ -360,7 +360,6 @@
   "Medium": "보통",
   "Large": "크게",
   "Search controllers…": "컨트롤러 검색…",
-  "Animated": "애니메이션",
   "No matching controllers.": "일치하는 컨트롤러가 없습니다.",
   "Add a folder with a skin.json and its images to the skins folder. Your own skins appear alongside the included controller designs.": "skin.json과 이미지가 포함된 폴더를 스킨 폴더에 추가하세요. 사용자 스킨은 기본 컨트롤러 디자인과 함께 표시됩니다.",
   "Match controller colours": "컨트롤러 색상에 맞추기",

@@ -322,6 +322,7 @@ mod tests {
             });
             input
         };
+        crate::pad::wait_for_artwork(&ctx, crate::pad::live_index("", 0, None));
         let mut idle = ctx.run_ui(input(), |ui| callback(ui));
         {
             let mut live = shared.live.lock().unwrap();

@@ -9,3 +9,4 @@
 /skins/
 *.exe
 *.pdb
+__pycache__/

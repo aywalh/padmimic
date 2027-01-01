@@ -128,6 +128,26 @@ pub(crate) fn anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Deb
     ctx.animate_bool_with_time(egui::Id::new(id), on, if motion() { secs } else { 0.0 })
 }
 
+/// How many frames in a row this child window has been open.
+fn frames_open(ctx: &egui::Context, window: &str) -> u64 {
+    let now = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let (first, last) = d.get_temp_mut_or(egui::Id::new(("open", window)), (now, now));
+        if *last + 1 < now { *first = now } // was closed in between
+        *last = now;
+        now - *first
+    })
+}
+
+/// A new child window is built cloaked and revealed once its first pictures are on it, so nothing
+/// half-finished ever flashes up. Call it inside the window; build the window `with_visible(age > 0)`.
+fn reveal(ctx: &egui::Context, title: &str, age: u64) {
+    const DRAWN: u64 = 3;
+    if age == 0 { winio::cloak(title, true) }
+    if age == DRAWN { winio::cloak(title, false) }
+    if age < DRAWN { ctx.request_repaint_of(egui::ViewportId::ROOT) }
+}
+
 pub(crate) fn anim_to(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, v: f32, secs: f32) -> f32 {
     ctx.animate_value_with_time(egui::Id::new(id), v, if motion() { secs } else { 0.0 })
 }
@@ -305,6 +325,7 @@ pub(crate) fn segmented(ui: &mut egui::Ui, id: &str, sel: &mut u8, options: &[&s
     let w = (rect.width() - 6.0) / n;
     let p = ui.painter();
     p.rect_filled(rect, 18.0, c.idle);
+    p.rect_stroke(rect, 18.0, Stroke::new(1.0, c.line), StrokeKind::Inside);
     let x = anim_to(ui.ctx(), ("seg", id), *sel as f32, 0.22);
     let thumb = Rect::from_min_size(Pos2::new(rect.left() + 3.0 + x * w, rect.top() + 3.0), vec2(w, 30.0));
     p.rect_filled(thumb.translate(vec2(0.0, 1.0)), 15.0, Color32::from_black_alpha(30));
@@ -316,6 +337,17 @@ pub(crate) fn segmented(ui: &mut egui::Ui, id: &str, sel: &mut u8, options: &[&s
         ui.painter().text(r.center(), Align2::CENTER_CENTER, *o, if on { bold(13.0) } else { FontId::proportional(13.0) }, if on { c.text } else { c.weak });
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { *sel = i as u8 }
     }
+}
+
+/// Search box in the same shape as `segmented`, filling the rest of the row.
+fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str) {
+    let c = pal(ui.visuals().dark_mode);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    ui.painter().rect_filled(rect, 18.0, c.idle);
+    ui.painter().rect_stroke(rect, 18.0, Stroke::new(1.0, c.line), StrokeKind::Inside);
+    let edit = egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).vertical_align(egui::Align::Center);
+    let r = ui.put(rect.shrink2(vec2(16.0, 6.0)), edit);
+    if r.has_focus() { ui.painter().rect_stroke(rect, 18.0, Stroke::new(1.5, c.acc), StrokeKind::Inside); }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1254,16 +1286,17 @@ impl App {
         if drag.drag_started_by(egui::PointerButton::Primary) { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag) }
 
         let height = 2.0 * (HEADER_CENTER_Y - f32::from(SIDEBAR_TOP));
-        let (r, logo) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         // the start screen draws the mark; hovering it here draws it again
-        let hover = logo.contains_pointer();
+        let center = Pos2::new(if compact { r.center().x } else { r.left() + SIDEBAR_ICON_X }, r.center().y);
+        let scale = 0.94;
+        let hover = ui.rect_contains_pointer(Rect::from_center_size(center, crate::brand::INK * scale));
         let idle = self.brand_started.is_none_or(|s| s.elapsed().as_secs_f32() >= crate::brand::DRAW_SECONDS);
         if hover && !self.brand_hover && idle && motion() { self.brand_started = Some(Instant::now()) }
         self.brand_hover = hover;
         let draw = self.brand_started.map_or(crate::brand::DRAW_SECONDS, |s| s.elapsed().as_secs_f32());
         if draw < crate::brand::DRAW_SECONDS { ctx.request_repaint() }
-        let center = Pos2::new(if compact { r.center().x } else { r.left() + SIDEBAR_ICON_X }, r.center().y);
-        crate::brand::mark(ui.painter(), center, 0.94, c.text, draw);
+        crate::brand::mark(ui.painter(), center, scale, c.text, draw);
         ui.add_space(64.0 - height);
 
         let items = [(Icon::Pad, tr("Controller")), (Icon::Keyboard, tr("Keyboard")), (Icon::Palette, tr("Customization")), (Icon::Gear, tr("Settings")), (Icon::Gauge, tr("Latency meter")), (Icon::Info, tr("About padmimic"))];
@@ -1512,46 +1545,41 @@ impl App {
         }
     }
 
-    /// Animate the content of a fixed-size surface: avoid reallocating the native swapchain every frame.
+    /// Shown once fully drawn in place; on closing Windows fades the whole window. Fading the content
+    /// ourselves would leave the glass behind it standing there grey.
     fn settings_side(&mut self, ctx: &egui::Context) {
-        let mut desired_right = self.side_right;
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) { self.settings_open = false }
         if self.settings_open {
             match self.settings_beside(ctx) {
-                Some(right) => desired_right = right,
+                // other side: this frame closes the window, the next one opens it over there
+                Some(right) if right != self.side_right => { self.side_right = right; self.side_applied = false; ctx.request_repaint(); return }
+                Some(_) => {}
                 None => { self.settings_open = false; self.go(Tab::Settings); }
             }
         }
-        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) { self.settings_open = false }
-        // Finish the fade-out on one side before revealing the panel on the other.
-        let switching = self.settings_open && desired_right != self.side_right;
-        let t = anim(ctx, "side", self.settings_open && !switching, 0.27);
-        if t <= 0.0 {
-            self.side_applied = false;
-            if switching { self.side_right = desired_right; ctx.request_repaint(); }
-            return;
-        }
-        if t < 1.0 { ctx.request_repaint(); }
-        let e = t * t * (3.0 - 2.0 * t);
+        if !self.settings_open { self.side_applied = false; return }
         let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else { return };
         let x = if self.side_right { outer.right() + SIDE_GAP } else { outer.left() - SIDE_GAP - SIDE_W };
-        let mut open = self.settings_open;
+        let mut open = true;
+        let age = frames_open(ctx, "settings");
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("settings"),
             egui::ViewportBuilder::default().with_title(SETTINGS_TITLE).with_decorations(false).with_transparent(true).with_taskbar(false)
-                .with_has_shadow(false).with_resizable(false).with_position(Pos2::new(x, outer.top())).with_inner_size([SIDE_W, outer.height()]),
+                .with_has_shadow(false).with_resizable(false).with_position(Pos2::new(x, outer.top())).with_inner_size([SIDE_W, outer.height()])
+                .with_visible(age > 0),
             |vui, _| {
                 let vctx = vui.ctx().clone();
+                reveal(&vctx, SETTINGS_TITLE, age);
                 if !self.side_applied && winio::own_window(SETTINGS_TITLE).is_some() {
                     winio::round_corners(SETTINGS_TITLE);
+                    winio::fade_windows(SETTINGS_TITLE, motion());
                     // same Mica / Acrylic as the main window, so both look alike over any background
                     winio::set_backdrop(SETTINGS_TITLE, self.material_kind(), vctx.theme() == Theme::Dark);
                     self.side_applied = true;
                 }
                 let c = pal(vctx.theme() == Theme::Dark);
                 let full = vctx.content_rect();
-                // plain fade in / out, nothing slides
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                    ui.set_opacity(e);
                     ui.painter().rect_filled(full, 18., c.side);
                     if self.aurora_on() { aurora(ui.painter(), full, vctx.input(|i| i.time) as f32, c.acc, vctx.theme() == Theme::Dark) }
                     let inner = Rect::from_min_max(full.min + vec2(20., 16.), full.max + vec2(-20., -16.));
@@ -1586,7 +1614,7 @@ impl App {
             if t < 1.0 {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(full.translate(vec2(-t * w * 0.3, 0.0))).id_salt("set_list"), |ui| {
                     ui.set_opacity(1.0 - t * 0.7);
-                    if let Some(i) = self.settings_list(ui) { self.set_page = i; self.set_detail = true }
+                    if let Some(i) = self.settings_list(ui, false) { self.set_page = i; self.set_detail = true }
                 });
             }
             if t > 0.0 {
@@ -1605,7 +1633,7 @@ impl App {
             let list = Rect::from_min_size(full.min, vec2(260.0, full.height()));
             let page = Rect::from_min_max(Pos2::new(list.right() + 28.0, full.top()), Pos2::new(full.right().min(list.right() + 28.0 + 640.0), full.bottom()));
             ui.scope_builder(egui::UiBuilder::new().max_rect(list).id_salt("set_list"), |ui| {
-                if let Some(i) = self.settings_list(ui) { self.set_page = i; self.page_t = Instant::now() }
+                if let Some(i) = self.settings_list(ui, true) { self.set_page = i; self.page_t = Instant::now() }
             });
             ui.scope_builder(egui::UiBuilder::new().max_rect(page).id_salt("set_page"), |ui| {
                 {
@@ -1619,14 +1647,14 @@ impl App {
     }
 
     /// The page list: coloured icon tiles, names, chevrons, grouped like a phone's settings.
-    fn settings_list(&mut self, ui: &mut egui::Ui) -> Option<u8> {
+    fn settings_list(&mut self, ui: &mut egui::Ui, beside_page: bool) -> Option<u8> {
         let c = pal(ui.visuals().dark_mode);
         let mut hit = None;
         group(ui, |ui| {
             for (i, (icon, name)) in SET_PAGES.iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
                 let h = anim(ui.ctx(), resp.id, resp.hovered(), 0.12);
-                let sel = self.set_page as usize == i;
+                let sel = beside_page && self.set_page as usize == i;
                 let p = ui.painter();
                 if h > 0.0 || sel { p.rect_filled(rect.expand2(vec2(8.0, -2.0)), 12.0, c.hover.gamma_multiply(if sel { 0.8 } else { h * 0.6 })); }
                 let tile = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), vec2(30.0, 30.0));
@@ -1648,6 +1676,7 @@ impl App {
         let (st, status) = { let l = self.s.live.lock().unwrap(); (l.stats, l.status.clone()) };
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr(&status)).size(12.0).color(c.weak));
+            if self.tab == Tab::Custom { return }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!(
                     "pad {} · {} upd/s · engine {} Hz · virt {}",
@@ -1742,10 +1771,10 @@ impl App {
 
     /// 3×3 grid around a stick / d-pad; the centre opens the element dialog.
     fn dir_grid(&mut self, ui: &mut egui::Ui, mk: impl Fn(u8) -> Elem, center: &str, dlg: Dlg, active: &[Elem], centre_active: bool) {
-        let w = ((ui.available_width() - 16.0) / 3.0).clamp(60.0, 120.0);
+        let w = ((ui.available_width() - 16.0) / 3.0).clamp(60.0, 160.0);
         let sz = vec2(w, 50.0);
         const LAYOUT: [[i8; 3]; 3] = [[7, 0, 1], [6, -1, 2], [5, 4, 3]];
-        egui::Grid::new(center).spacing([8.0, 8.0]).show(ui, |ui| {
+        egui::Grid::new(mk(0)).spacing([8.0, 8.0]).show(ui, |ui| {
             for row in LAYOUT {
                 for d in row {
                     if d < 0 {
@@ -1865,8 +1894,12 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), hgt), Sense::hover());
             s.paint(ui.painter(), Rect::from_center_size(r.center(), vec2(w, hgt)), phys);
         } else {
+            let model = crate::pad::live_index(&self.st.pad_skin, self.st.pad_model, sony);
+            let extra = sony.map_or(0, |sample| sample.extra);
+            // choosing a look: only the look, the readings belong to the controller page
+            if self.tab == Tab::Custom { crate::pad::design(ui, model, phys, 340.0, extra); return }
             let sticks = self.p.sets[self.cur()].sticks.clone();
-            crate::pad::controller_sized(ui, crate::pad::live_index(&self.st.pad_skin, self.st.pad_model, sony) as u8, phys, out, &sticks, &mut self.trail, if self.tab == Tab::Custom { 300.0 } else { 440.0 }, sony.map_or(0, |sample| sample.extra));
+            crate::pad::controller_sized(ui, model as u8, phys, out, &sticks, &mut self.trail, 440.0, extra);
         }
     }
 
@@ -1885,24 +1918,27 @@ impl App {
         let sony = self.s.live.lock().unwrap().sony;
         let mi = pad::live_index(&self.st.pad_skin, self.st.pad_model, sony);
         let title = self.skins.iter().find(|s| s.id == self.st.pad_skin).map(|s| s.name.clone()).unwrap_or_else(|| MODELS[mi].name.into());
-        card(ui, &title, |ui| self.live_view(ui, &phys, vigem.then_some(&out)));
-
+        let auto = pad::is_auto(&self.st.pad_skin, self.st.pad_model);
+        card(ui, &title, |ui| {
+            let size = vec2(ui.available_width(), 36.0);
+            let at = Rect::from_min_size(Pos2::new(ui.max_rect().left(), ui.max_rect().top() - 6.0), size);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                if pill(ui, tr("Automatic layout"), auto).clicked() { self.st.pad_skin = "auto".into() }
+            });
+            self.live_view(ui, &phys, vigem.then_some(&out))
+        });
         ui.add_space(16.0);
-        if ui.selectable_label(pad::is_auto(&self.st.pad_skin, self.st.pad_model), tr("Automatic layout")).clicked() {
-            self.st.pad_skin = "auto".into();
-        }
-        segmented(ui, "cust_filter", &mut self.cust_filter, &[tr("All"), "PS5", "PS4", "Xbox", tr("My skins")]);
-        ui.add_space(14.0);
         let gap = 14.0;
         let full = ui.available_width();
         let cols = ((full + gap) / (230.0 + gap)).floor().max(1.0);
         let tw = ((full - gap * (cols - 1.0)) / cols).floor();
-        let f = self.cust_filter;
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.cust_search).hint_text(tr("Search controllers…")).desired_width((full - 100.0).max(100.0)));
-            ui.weak(format!("{}", MODELS.len()));
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui(vec2((full * 0.55).min(420.0), 36.0), |ui| segmented(ui, "cust_filter", &mut self.cust_filter, &[tr("All"), "PS5", "PS4", "Xbox", tr("My skins")]));
+            search_field(ui, &mut self.cust_search, tr("Search controllers…"));
         });
         ui.add_space(12.0);
+        let f = self.cust_filter;
         let search = self.cust_search.trim().to_lowercase();
         let selected = pad::selected_index(&self.st.pad_skin, self.st.pad_model);
         let mut visible = 0;
@@ -1913,9 +1949,8 @@ impl App {
                 for (mi, md) in MODELS.iter().enumerate().filter(|(_, m)| m.matches_filter(f) && (m.name.to_lowercase().contains(&search) || m.id.contains(&search) || m.tag().to_lowercase().contains(&search))) {
                     visible += 1;
                     let chosen = !pad::is_auto(&self.st.pad_skin, self.st.pad_model) && !self.skins.iter().any(|s| s.id == self.st.pad_skin) && selected == mi;
-                    let tag = if md.animated() { format!("{} · {}", md.tag(), tr("Animated")) } else { md.tag().into() };
                     let id = ui.id().with(("tile", mi));
-                    if pad::tile(ui, tw, md.name, &tag, chosen, |p, r, demo| { if let Some(g) = demo { pad::paint_model(p, id, r, mi, &g) } else { pad::thumbnail(p, r, mi) } }).clicked() {
+                    if pad::tile(ui, tw, md.name, md.tag(), chosen, |p, r, demo| { if let Some(g) = demo { pad::paint_model(p, id, r, mi, &g) } else { pad::thumbnail(p, r, mi) } }).clicked() {
                         pick = Some((mi as u8, format!("builtin:{}", md.id)));
                     }
                 }
@@ -2752,7 +2787,7 @@ impl App {
                 group(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(tr("Profile folder:"));
-                        ui.add(egui::TextEdit::singleline(&mut st.profile_dir).desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut st.profile_dir).margin(vec2(10.0, 7.0)).desired_width(f32::INFINITY));
                     });
                     rg(tr("Recent profiles")).show(ui, &mut st.recent_count, 1..=100);
                 });
@@ -2985,11 +3020,14 @@ impl App {
     /// Latency meter in its own window, so it can sit next to the game while padmimic stays small.
     fn latency_window(&mut self, ctx: &egui::Context) -> bool {
         let mut open = true;
+        let (title, age) = (format!("padmimic · {}", tr("Latency meter")), frames_open(ctx, "latency"));
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("latency"),
-            egui::ViewportBuilder::default().with_title(format!("padmimic · {}", tr("Latency meter"))).with_inner_size([600.0, 380.0]).with_min_inner_size([460.0, 300.0]).with_decorations(false),
+            egui::ViewportBuilder::default().with_title(&title).with_inner_size([600.0, 380.0]).with_min_inner_size([460.0, 300.0]).with_decorations(false)
+                .with_visible(age > 0),
             |vui, _| {
                 let ctx = vui.ctx().clone();
+                reveal(&ctx, &title, age);
                 window_edges(&ctx, false);
                 let c = pal(ctx.theme() == Theme::Dark);
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(c.panel).inner_margin(14)).show(vui, |ui| {

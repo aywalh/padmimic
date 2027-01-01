@@ -360,7 +360,6 @@
   "Medium": "中",
   "Large": "大",
   "Search controllers…": "搜索控制器…",
-  "Animated": "动态",
   "No matching controllers.": "没有匹配的控制器。",
   "Add a folder with a skin.json and its images to the skins folder. Your own skins appear alongside the included controller designs.": "将包含 skin.json 和图片的文件夹添加到皮肤文件夹。自定义皮肤会与内置控制器设计一起显示。",
   "Match controller colours": "匹配控制器配色",

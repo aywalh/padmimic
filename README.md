@@ -29,13 +29,13 @@ Enable **Keyboard** mappings, turn padmimic **On**, and use the live preview to 
 
 Connect your pad and open **Controller** to check live inputs. Assign an output to a button, stick direction or trigger, then save the mappings as a profile. Each profile has up to eight mapping sets.
 
-![The padmimic controller view with live input and stick mappings](docs/redesign.png)
-
 DualShock 4 and DualSense input is supported over USB and Bluetooth. Choose **Automatic layout** in Customization to match the preview and pop-out to the detected controller. Touchpad clicks and supported DualSense mute-button reports can be mapped in the Buttons card.
 
 ## Choose your controller design
 
 Pick from **39 static designs** under **Customization**, or import your own skin. Buttons, sticks and triggers react to live input.
+
+![The padmimic Customization page with the controller preview and the design gallery](docs/redesign.png)
 
 <details>
 <summary>Browse a selection of controller designs</summary>
